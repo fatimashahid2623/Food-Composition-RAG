@@ -939,8 +939,13 @@ class HashingEmbedder:
         n = np.linalg.norm(v)
         return v / n if n else v
 
-    def embed_docs(self, texts):
-        return np.vstack([self._vec(t) for t in texts])
+    def embed_docs(self, texts, progress=None):
+        out = []
+        for i, t in enumerate(texts):
+            out.append(self._vec(t))
+            if progress and (i % 50 == 0 or i == len(texts) - 1):
+                progress(i + 1, len(texts))
+        return np.vstack(out) if out else np.zeros((0, self.dim), dtype=np.float32)
 
     def embed_query(self, text):
         return self._vec(text)[None, :]
@@ -968,30 +973,33 @@ class FastEmbedder:
         self.name = model_name
         self.model = TextEmbedding(model_name=model_name, cache_dir=CACHE_DIR, threads=EMBED_THREADS)
 
-    def embed_docs(self, texts):
+    def embed_docs(self, texts, progress=None):
         out = []
         for i in range(0, len(texts), EMBED_BATCH):
             out.extend(self.model.passage_embed(texts[i:i + EMBED_BATCH], batch_size=EMBED_BATCH))
-            if i % (EMBED_BATCH * 20) == 0:
-                log.info("Embedding chunks %d/%d (RAM %d MB)", min(i + EMBED_BATCH, len(texts)), len(texts), rss_mb())
+            done = min(i + EMBED_BATCH, len(texts))
+            if progress:
+                progress(done, len(texts))
+            if i % (EMBED_BATCH * 25) == 0:
+                log.info("Embedding chunks %d/%d (RAM %d MB)", done, len(texts), rss_mb())
         return np.array(out, dtype=np.float32)
 
     def embed_query(self, text):
         return np.array(list(self.model.query_embed([text])), dtype=np.float32)
 
 
-def make_embedder():
-    if EMBED_MODEL.lower() in ("hashing", "none", "light"):
-        log.info("EMBED_MODEL=%s -> using the lightweight built-in embedder (lowest memory).", EMBED_MODEL)
-        return HashingEmbedder()
+def load_semantic_embedder():
+    """Returns a FastEmbedder, or None if disabled / the model cannot be downloaded."""
+    if EMBED_MODEL.lower() in ("hashing", "none", "light", "off"):
+        log.info("EMBED_MODEL=%s -> semantic embeddings disabled; using the fast built-in index only.", EMBED_MODEL)
+        return None
     for attempt in range(3):
         try:
             return FastEmbedder(EMBED_MODEL)
         except Exception as e:
             log.warning("Embedding model load failed (attempt %d/3): %s", attempt + 1, e)
             time.sleep(3)
-    log.warning("Falling back to the offline hashing embedder (retrieval still works, slightly less semantic).")
-    return HashingEmbedder()
+    return None
 
 
 # ----------------------------------------------------------------------------
@@ -1065,11 +1073,11 @@ def _has(phrase, text):
 
 
 class Retriever:
-    def __init__(self, chunks, embedder):
+    def __init__(self, chunks, embedder, progress=None):
         self.chunks = chunks
         self.embedder = embedder
         t0 = time.time()
-        vecs = embedder.embed_docs([c["text"] for c in chunks]).astype(np.float32)
+        vecs = embedder.embed_docs([c["text"] for c in chunks], progress).astype(np.float32)
         faiss.normalize_L2(vecs)
         self.index = faiss.IndexFlatIP(vecs.shape[1])
         self.index.add(vecs)
@@ -1167,27 +1175,93 @@ class Retriever:
 # ----------------------------------------------------------------------------
 # Startup: build chunks + embeddings + FAISS in a background thread
 # ----------------------------------------------------------------------------
-STATE = {"retriever": None, "error": None, "chunks": 0, "embedder": None}
-READY = threading.Event()
+STATE = {
+    "retriever": None,       # active index (fast index first, replaced by the semantic one when ready)
+    "chunks": 0,
+    "fast_ready": False,
+    "stage": "starting",     # starting | fast | loading_model | embedding | ready | semantic_off | error
+    "done": 0, "total": 0,   # embedding progress
+    "started": time.time(),
+    "embed_started": None,
+    "error": None,
+}
+READY = threading.Event()   # set as soon as the fast index can answer questions
+
+
+def _progress(done, total):
+    STATE["done"], STATE["total"] = done, total
 
 
 def build_index():
+    """Phase 1: instant keyword/hashing index (app usable in ~1 s).
+    Phase 2: download the embedding model and create semantic embeddings in the background,
+    then swap the FAISS index in. Progress is shown live in the UI."""
     try:
-        t0 = time.time()
         chunks = build_chunks()
-        embedder = make_embedder()
-        log.info("Embedding model loaded (RAM %d MB).", rss_mb())
-        STATE["retriever"] = Retriever(chunks, embedder)
         STATE["chunks"] = len(chunks)
-        STATE["embedder"] = embedder.name
+        STATE["retriever"] = Retriever(chunks, HashingEmbedder())
+        STATE["fast_ready"], STATE["stage"] = True, "fast"
+        READY.set()
+        log.info("Fast index ready: %d chunks (RAM %d MB). Answers work now.", len(chunks), rss_mb())
+
+        STATE["stage"] = "loading_model"
+        embedder = load_semantic_embedder()
+        if embedder is None:
+            STATE["stage"] = "semantic_off"
+            log.info("Continuing with the fast index only.")
+            return
+        log.info("Embedding model loaded (RAM %d MB). Creating embeddings...", rss_mb())
+        STATE["stage"], STATE["embed_started"] = "embedding", time.time()
+        STATE["done"], STATE["total"] = 0, len(chunks)
+        semantic = Retriever(chunks, embedder, progress=_progress)
+        STATE["retriever"] = semantic  # atomic swap
         import gc
         gc.collect()
-        log.info("Knowledge base ready: %d chunks in %.1fs (RAM %d MB).", len(chunks), time.time() - t0, rss_mb())
+        STATE["stage"] = "ready"
+        log.info("Semantic embeddings ready: %d chunks in %.0fs (RAM %d MB).",
+                 len(chunks), time.time() - STATE["embed_started"], rss_mb())
     except Exception as e:
         log.exception("Index build failed")
-        STATE["error"] = str(e)
+        STATE["error"], STATE["stage"] = str(e), ("fast_error" if STATE["fast_ready"] else "error")
     finally:
         READY.set()
+
+
+def progress_bar(done, total, width=24):
+    pct = int(100 * done / total) if total else 0
+    filled = int(width * pct / 100)
+    return f"`{'█' * filled}{'░' * (width - filled)}` **{pct}%** ({done}/{total} chunks)"
+
+
+def status_markdown():
+    s, el = STATE["stage"], int(time.time() - STATE["started"])
+    lines = ["### 📊 Knowledge base status"]
+    if not STATE["fast_ready"]:
+        lines.append(f"⏳ Loading the food table... ({el}s)")
+        return "\n\n".join(lines)
+    lines.append(f"✅ **Fast index ready** - {STATE['chunks']} chunks (198 foods, 17 dishes, RDAs...). You can ask questions now.")
+    if s == "loading_model":
+        lines.append(f"⏳ Downloading the AI embedding model `{EMBED_MODEL}`... ({el}s)")
+    elif s == "embedding":
+        rate = ""
+        if STATE["done"] and STATE["embed_started"]:
+            sec = (time.time() - STATE["embed_started"]) / STATE["done"] * (STATE["total"] - STATE["done"])
+            rate = f" - about {int(sec)}s left"
+        lines.append(f"⏳ **Creating semantic embeddings** ({EMBED_MODEL}):  \n{progress_bar(STATE['done'], STATE['total'])}{rate}")
+    elif s == "ready":
+        lines.append(f"✅ **Semantic embeddings ready** - FAISS index with `{EMBED_MODEL}` is active.")
+    elif s == "semantic_off":
+        lines.append("ℹ️ Semantic model unavailable or disabled - using the fast index (answers are still accurate).")
+    elif s in ("error", "fast_error"):
+        lines.append(f"⚠️ Embedding error: {STATE['error']} - the fast index is still answering.")
+    mem = rss_mb()
+    if mem > 0:
+        lines.append(f"<sub>Memory in use: {mem} MB</sub>")
+    return "\n\n".join(lines)
+
+
+def status_finished():
+    return STATE["stage"] in ("ready", "semantic_off", "error", "fast_error")
 
 
 # ----------------------------------------------------------------------------
@@ -1203,6 +1277,8 @@ Rules:
 - For comparisons, use a short markdown table. For calculations (e.g. a 250 g portion, or a meal), show the arithmetic
   from the per-100 g values.
 - If a NOTE says a printed value looks like a misprint, mention it.
+- Context blocks starting with [upload ...] come from a document the USER uploaded; cite them as (file name, page N)
+  and make clear which facts come from the user's document and which from the Pakistan table.
 - If the answer is not in the context, say that this table does not contain it, and suggest a related item it does contain.
 - Answer in the user's language (English or Urdu/Roman Urdu). Be concise and practical.
 - You may add one line of general nutrition guidance, but clearly mark it as general advice, not from the table.
@@ -1277,18 +1353,158 @@ def history_pairs(history):
     return pairs
 
 
-def build_context(question, history):
+# ----------------------------------------------------------------------------
+# User uploads (per browser session): extract text -> chunk -> embed -> search
+# ----------------------------------------------------------------------------
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
+MAX_UPLOAD_CHUNKS = int(os.getenv("MAX_UPLOAD_CHUNKS", "800"))
+
+
+def extract_pages(path):
+    """Returns [(page_no, text)] for .pdf, .txt, .md, .csv files."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        from pypdf import PdfReader
+        reader = PdfReader(path)
+        return [(i + 1, page.extract_text() or "") for i, page in enumerate(reader.pages)]
+    with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+        text = fh.read()
+    if ext == ".csv":
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        header = lines[0] if lines else ""
+        # 25 rows per "page", each page repeats the header so values keep their column names
+        return [(i // 25 + 1, header + "\n" + "\n".join(lines[i:i + 25]))
+                for i in range(1, max(len(lines), 2), 25)]
+    return [(1, text)]
+
+
+def chunk_pages(pages, fname, size=1000, overlap=150):
+    chunks = []
+    for pno, text in pages:
+        text = re.sub(r"[ \t]+", " ", text).strip()
+        start = 0
+        while start < len(text):
+            piece = text[start:start + size].strip()
+            if len(piece) > 15:
+                chunks.append({"id": f"upload:{fname}:p{pno}:{start}", "kind": "upload",
+                               "text": f"[upload: {fname}, page {pno}]\n{piece}"})
+            start += size - overlap
+    return chunks
+
+
+def add_documents(files, docs):
+    """Gradio generator: yields (docs_state, status_markdown) while embedding, so progress is visible."""
+    docs = docs or {"chunks": [], "vecs": None, "embedder": None, "files": []}
+    if not files:
+        yield docs, "Please choose a file first (.pdf with selectable text, .txt, .md or .csv)."
+        return
+    if not READY.is_set():
+        READY.wait(timeout=60)
+    files = files if isinstance(files, list) else [files]
+    new_chunks, notes = [], []
+    for f in files:
+        path = f if isinstance(f, str) else getattr(f, "name", str(f))
+        fname = os.path.basename(path)
+        if os.path.getsize(path) > MAX_UPLOAD_MB * 1024 * 1024:
+            notes.append(f"❌ **{fname}**: larger than {MAX_UPLOAD_MB} MB.")
+            continue
+        yield docs, f"📖 Reading **{fname}**..."
+        try:
+            pages = extract_pages(path)
+        except Exception as e:
+            notes.append(f"❌ **{fname}**: could not read ({e}).")
+            continue
+        chars = sum(len(p[1].strip()) for p in pages)
+        if not path.lower().endswith(".pdf") and chars < 5:
+            notes.append(f"❌ **{fname}**: the file is empty.")
+            continue
+        if path.lower().endswith(".pdf") and chars < 100:
+            notes.append(f"⚠️ **{fname}**: no selectable text found ({len(pages)} pages). It is probably a scanned "
+                         "image PDF - run OCR on it first (e.g. Google Drive: *Open with Google Docs*, or "
+                         "*ocrmypdf*), then upload the text version. The Pakistan table itself is already built in.")
+            continue
+        cks = chunk_pages(pages, fname)
+        new_chunks += cks
+        notes.append(f"✅ **{fname}**: {len(pages)} page(s), {len(cks)} chunk(s).")
+    if not new_chunks:
+        yield docs, "\n\n".join(notes)
+        return
+    room = MAX_UPLOAD_CHUNKS - len(docs["chunks"])
+    if room <= 0:
+        yield docs, f"Upload limit reached ({MAX_UPLOAD_CHUNKS} chunks). Click *Clear uploads* first."
+        return
+    if len(new_chunks) > room:
+        notes.append(f"⚠️ Only the first {room} chunks were indexed (limit {MAX_UPLOAD_CHUNKS}).")
+        new_chunks = new_chunks[:room]
+
+    embedder = STATE["retriever"].embedder
+    total, vecs, t0 = len(new_chunks), [], time.time()
+    texts = [c["text"] for c in new_chunks]
+    step = 8
+    for i in range(0, total, step):
+        vecs.append(embedder.embed_docs(texts[i:i + step]))
+        done = min(i + step, total)
+        yield docs, ("\n\n".join(notes) + f"\n\n⏳ **Creating embeddings** ({embedder.name}):  \n"
+                     + progress_bar(done, total))
+    vecs = np.vstack(vecs).astype(np.float32)
+    faiss.normalize_L2(vecs)
+    if docs["vecs"] is not None and docs["embedder"] != embedder.name:  # model upgraded meanwhile: re-embed old
+        old = embedder.embed_docs([c["text"] for c in docs["chunks"]]).astype(np.float32)
+        faiss.normalize_L2(old)
+        docs["vecs"] = old
+    docs["vecs"] = vecs if docs["vecs"] is None else np.vstack([docs["vecs"], vecs])
+    docs["chunks"] = docs["chunks"] + new_chunks
+    docs["embedder"] = embedder.name
+    docs["files"] = sorted(set(docs["files"]) | {c["id"].split(":")[1] for c in new_chunks})
+    yield docs, ("\n\n".join(notes) + f"\n\n✅ **Embeddings created** for {total} chunks in {time.time() - t0:.0f}s. "
+                 f"Your document(s) are now searchable: {', '.join(docs['files'])}.")
+
+
+def clear_documents():
+    return {"chunks": [], "vecs": None, "embedder": None, "files": []}, "Uploads cleared."
+
+
+def search_uploads(query, docs, k=4):
+    if not docs or not docs.get("chunks"):
+        return []
+    embedder = STATE["retriever"].embedder
+    if docs["embedder"] != embedder.name:  # semantic model finished after the upload -> refresh vectors
+        v = embedder.embed_docs([c["text"] for c in docs["chunks"]]).astype(np.float32)
+        faiss.normalize_L2(v)
+        docs["vecs"], docs["embedder"] = v, embedder.name
+    qv = embedder.embed_query(query).astype(np.float32)
+    faiss.normalize_L2(qv)
+    dense = np.argsort(-(docs["vecs"] @ qv[0]))[:20]
+    bm = BM25Okapi([tokenize(c["text"]) for c in docs["chunks"]]).get_scores(tokenize(query))
+    sparse = np.argsort(-bm)[:20]
+    score = {}
+    for r, i in enumerate(dense):
+        score[i] = score.get(i, 0) + 1 / (60 + r)
+    for r, i in enumerate(sparse):
+        if bm[i] > 0:
+            score[i] = score.get(i, 0) + 1 / (60 + r)
+    return [docs["chunks"][i] for i, _ in sorted(score.items(), key=lambda x: -x[1])[:k]]
+
+
+# ----------------------------------------------------------------------------
+# RAG answer
+# ----------------------------------------------------------------------------
+def build_context(question, history, docs=None, only_uploads=False):
     r = STATE["retriever"]
     pairs = history_pairs(history)
     query = question
     if pairs and len(tokenize(question)) <= 6:  # short follow-up like "and its iron?"
         query = pairs[-1][0] + " " + question
     blocks = []
-    analytic = r.analytic_chunk(query)
-    if analytic:
-        blocks.append(("computed-ranking", analytic))
-    for c in r.search(query):
+    has_docs = bool(docs and docs.get("chunks"))
+    for c in search_uploads(query, docs, k=8 if only_uploads else 3):
         blocks.append((c["id"], c["text"]))
+    if not (only_uploads and has_docs):
+        analytic = r.analytic_chunk(query)
+        if analytic:
+            blocks.insert(0, ("computed-ranking", analytic))
+        for c in r.search(query):
+            blocks.append((c["id"], c["text"]))
     out, used = [], 0
     for cid, text in blocks:
         if used + len(text) > MAX_CONTEXT_CHARS and out:
@@ -1298,7 +1514,7 @@ def build_context(question, history):
     return "\n\n---\n\n".join(out), [cid for cid, _ in blocks][:len(out)], pairs
 
 
-def respond(message, history):
+def respond(message, history, only_uploads=False, docs=None):
     if isinstance(message, dict):  # multimodal textbox safety
         message = message.get("text", "")
     question = (message or "").strip()
@@ -1306,21 +1522,22 @@ def respond(message, history):
         yield "Please type a question about Pakistani foods."
         return
     if not READY.is_set():
-        yield "Building the knowledge base (embeddings + FAISS index)... this takes a moment on first start."
-        READY.wait(timeout=180)
-    if STATE["error"] or STATE["retriever"] is None:
+        yield "Loading the food table... one moment."
+        READY.wait(timeout=60)
+    if STATE["retriever"] is None:
         yield f"The knowledge base failed to load: {STATE['error']}"
         return
-
+    if only_uploads and not (docs and docs.get("chunks")):
+        only_uploads = False  # nothing uploaded yet -> answer from the built-in table
     try:
-        yield from _answer(question, history)
+        yield from _answer(question, history, docs, only_uploads)
     except Exception as e:
         log.exception("Error while answering")
         yield f"Sorry, something went wrong while answering: {e}. Please try again."
 
 
-def _answer(question, history):
-    context, ids, pairs = build_context(question, history)
+def _answer(question, history, docs, only_uploads):
+    context, ids, pairs = build_context(question, history, docs, only_uploads)
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     for u, a in pairs[-2:]:
         messages.append({"role": "user", "content": u[:600]})
@@ -1331,8 +1548,9 @@ def _answer(question, history):
     for piece in chat_stream(messages):
         answer += piece
         yield answer
-    refs = ", ".join(i for i in ids if not i.startswith("computed"))[:300]
-    yield answer + f"\n\n<sub>Retrieved: {refs}</sub>"
+    refs = ", ".join(i.split(":p")[0] if i.startswith("upload:") else i for i in ids if not i.startswith("computed"))
+    mode = "semantic FAISS" if STATE["stage"] == "ready" else "fast index"
+    yield answer + f"\n\n<sub>Retrieved ({mode}): {refs[:300]}</sub>"
 
 
 # ----------------------------------------------------------------------------
@@ -1354,19 +1572,45 @@ EXAMPLES = [
 DESCRIPTION = (
     "Ask anything about the **Food Composition Table for Pakistan (Revised 2001)** - 198 foods x 22 nutrients, "
     "17 traditional dishes with recipes, weaning & supplementary food mixes, RDAs and methodology. "
-    "All values are per 100 g edible portion. Powered by FAISS + Groq."
+    "All values are per 100 g edible portion. You can also upload your own document. Powered by FAISS + Groq."
 )
 
 
 def build_ui():
-    return gr.ChatInterface(
-        fn=respond,
-        title="🇵🇰 Pakistan Food Composition Table - AI Assistant",
-        description=DESCRIPTION,
-        examples=EXAMPLES,
-        cache_examples=False,
-        flagging_mode="never",
-    )
+    with gr.Blocks(title="Pakistan Food Composition Table - AI Assistant") as demo:
+        gr.Markdown("# 🇵🇰 Pakistan Food Composition Table - AI Assistant\n" + DESCRIPTION)
+        docs_state = gr.State(None)
+        with gr.Row():
+            with gr.Column(scale=1, min_width=300):
+                status = gr.Markdown(status_markdown())
+                timer = gr.Timer(2.0)
+                with gr.Accordion("📄 Upload your own document", open=False):
+                    gr.Markdown("Add a **.pdf** (with selectable text), **.txt**, **.md** or **.csv**. "
+                                "It is split into chunks, embedded and searched together with the Pakistan table. "
+                                "Uploads are private to your browser session.")
+                    files = gr.File(label="Choose file(s)", file_count="multiple",
+                                    file_types=[".pdf", ".txt", ".md", ".csv"])
+                    with gr.Row():
+                        add_btn = gr.Button("➕ Add to knowledge base", variant="primary")
+                        clear_btn = gr.Button("🗑️ Clear uploads")
+                    upload_status = gr.Markdown("No documents uploaded.")
+                    only_uploads = gr.Checkbox(label="Answer only from my uploaded documents", value=False)
+            with gr.Column(scale=3):
+                gr.ChatInterface(
+                    fn=respond,
+                    additional_inputs=[only_uploads, docs_state],
+                    examples=[[q, False, None] for q in EXAMPLES],
+                    cache_examples=False,
+                    flagging_mode="never",
+                )
+
+        def tick():
+            return status_markdown(), gr.Timer(active=not status_finished())
+
+        timer.tick(tick, outputs=[status, timer], show_progress="hidden")
+        add_btn.click(add_documents, inputs=[files, docs_state], outputs=[docs_state, upload_status])
+        clear_btn.click(clear_documents, outputs=[docs_state, upload_status])
+    return demo
 
 
 def in_colab():
@@ -1386,7 +1630,8 @@ def main():
     port = int(os.getenv("PORT", "7860"))
     share = os.getenv("SHARE", "1" if in_colab() else "0") == "1"
     log.info("Starting web UI on 0.0.0.0:%d (share=%s)", port, share)
-    demo.launch(server_name="0.0.0.0", server_port=port, share=share, show_error=True)
+    demo.launch(server_name="0.0.0.0", server_port=port, share=share, show_error=True,
+                max_file_size=f"{MAX_UPLOAD_MB}mb")
 
 
 if __name__ == "__main__":
