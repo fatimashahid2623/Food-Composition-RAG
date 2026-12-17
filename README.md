@@ -19,6 +19,7 @@ Everything in the stack is free, and it runs on **Google Colab** and on **Render
 | Child nutrition | 5 weaning foods and 4 supplementary food mixes (ingredients, method, nutrients) |
 | Reference tables | RDA for the Pakistani population (by age/sex, pregnancy, lactation), desirable dietary pattern, 2100-kcal food basket, growth chart |
 | Background | Preface (malnutrition situation), introduction, lab methods, and the 2001 vs 1985 statistical comparison |
+| **Your own files** | Upload a **.pdf (with selectable text), .txt, .md or .csv**. It is chunked, embedded with a live progress bar, and searched together with the table, or on its own |
 
 Example questions:
 
@@ -48,7 +49,12 @@ Example questions:
                                                       └──────────────────────────────────────────────┘
 ```
 
-- **Embeddings are created on every startup.** The web port opens straight away and the index builds in the background (about 1–2 minutes on Render's free CPU), so Render's port check doesn't time out.
+- **Two-phase startup, with live progress.** Embeddings are created on every startup:
+  1. **Fast index (about 1 second):** a lightweight built-in embedder plus keyword search. The app can answer straight away.
+  2. **Semantic index (background):** the `bge-small-en-v1.5` model is downloaded and the AI embeddings are created. When they finish, the FAISS index is swapped in automatically.
+
+  The **📊 Knowledge base status** panel on the left shows each step live, with a progress bar (`██████░░░░ 60% (170/281 chunks)`), the time left and memory use. Even if phase 2 is slow on Render's 0.1 CPU, the chat keeps working.
+- **Upload your own document:** open **📄 Upload your own document**, choose files and click **➕ Add to knowledge base**. You'll see *Reading → Creating embeddings (progress bar) → Embeddings created*. Uploads are private to your browser session. Tick **Answer only from my uploaded documents** to ignore the built-in table. Scanned PDFs (images only, like the original 2001 book) have no text to read, and the app tells you so. Run OCR on them first.
 - **Hybrid retrieval:** vector search (FAISS), keyword search (BM25) and exact matching on English, Urdu and Roman-Urdu food names (`atta`, `palak`, `daal masoor`, `anda` …).
 - **Exact rankings:** for questions like *"which legumes have the most protein?"* the app computes the ranking from the table itself, so the answer isn't limited to the few retrieved chunks.
 - **Fallbacks:** if the free Groq model hits its rate limit, the app retries with a second model. If the embedding model can't be downloaded, it switches to a built-in offline embedder.
@@ -161,14 +167,21 @@ Render passes the `PORT` variable and the app reads it automatically, so you don
 | `GROQ_API_KEY` | – | **Required.** Groq API key |
 | `GROQ_MODEL` | `openai/gpt-oss-120b` | Main chat model |
 | `GROQ_FALLBACK` | `openai/gpt-oss-20b` | Used on rate limits or errors |
-| `EMBED_MODEL` | `BAAI/bge-small-en-v1.5` | fastembed model (small, CPU, ONNX) |
+| `EMBED_MODEL` | `BAAI/bge-small-en-v1.5` | fastembed model (small, CPU, ONNX). Set it to `hashing` to skip the semantic phase and use the least memory |
 | `TOP_K` | `8` | Retrieved chunks per question |
 | `MAX_CONTEXT_CHARS` | `6500` | Context size (kept small for Groq free-tier token limits) |
-| `PDF_PATH` | auto (`*.pdf` next to app.py) | Extra text-based PDF to index |
+| `PDF_PATH` | auto (`*.pdf` next to app.py) | Extra text-based PDF to index at startup |
+| `EMBED_BATCH` | `4` | Chunks embedded per batch (keep small on 512 MB) |
+| `EMBED_THREADS` | `1` | CPU threads for embeddings |
+| `MAX_UPLOAD_MB` | `20` | Maximum upload size per file |
+| `MAX_UPLOAD_CHUNKS` | `800` | Maximum uploaded chunks per session |
 | `SHARE` | `1` on Colab, else `0` | Create a public gradio.live link |
 | `PORT` | `7860` | Web port (Render sets it) |
 
 ## Troubleshooting
+- **Embeddings look stuck**: watch the status panel. "Downloading the AI embedding model" or a slowly moving bar is normal on Render's 0.1 CPU and can take a few minutes. You can chat in the meantime. If you never need the semantic phase, set `EMBED_MODEL=hashing`.
+- **"Connection to the server was lost"**: the server restarted, usually because it ran out of memory. Check the Render logs for `Out of memory`. Keep `EMBED_BATCH=4`, or set `EMBED_MODEL=hashing`.
+- **Start command fails with `!python: command not found`**: the Render start command must be `python app.py`, without the `!`.
 - **"GROQ_API_KEY is not set"**: add the key in Render → *Environment*, or with `os.environ[...]` in Colab, then restart.
 - **Rate-limit or "model unavailable" messages**: the free tier has per-minute limits. Wait a minute, or set `GROQ_MODEL` to another model listed at https://console.groq.com/docs/models.
 - **Render build fails on a package**: add `PYTHON_VERSION=3.12.8` in the environment variables and redeploy.
