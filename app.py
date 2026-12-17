@@ -946,20 +946,44 @@ class HashingEmbedder:
         return self._vec(text)[None, :]
 
 
+def rss_mb():
+    """Current memory use of this process in MB (Linux), for the logs."""
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS"):
+                    return int(line.split()[1]) // 1024
+    except Exception:
+        pass
+    return -1
+
+
+EMBED_BATCH = int(os.getenv("EMBED_BATCH", "4"))      # small batches keep RAM low on Render free (512 MB)
+EMBED_THREADS = int(os.getenv("EMBED_THREADS", "1"))  # Render free has 0.1 CPU; more threads only add memory
+
+
 class FastEmbedder:
     def __init__(self, model_name):
         from fastembed import TextEmbedding
         self.name = model_name
-        self.model = TextEmbedding(model_name=model_name, cache_dir=CACHE_DIR, threads=int(os.getenv("EMBED_THREADS", "2")))
+        self.model = TextEmbedding(model_name=model_name, cache_dir=CACHE_DIR, threads=EMBED_THREADS)
 
     def embed_docs(self, texts):
-        return np.array(list(self.model.passage_embed(texts, batch_size=32)), dtype=np.float32)
+        out = []
+        for i in range(0, len(texts), EMBED_BATCH):
+            out.extend(self.model.passage_embed(texts[i:i + EMBED_BATCH], batch_size=EMBED_BATCH))
+            if i % (EMBED_BATCH * 20) == 0:
+                log.info("Embedding chunks %d/%d (RAM %d MB)", min(i + EMBED_BATCH, len(texts)), len(texts), rss_mb())
+        return np.array(out, dtype=np.float32)
 
     def embed_query(self, text):
         return np.array(list(self.model.query_embed([text])), dtype=np.float32)
 
 
 def make_embedder():
+    if EMBED_MODEL.lower() in ("hashing", "none", "light"):
+        log.info("EMBED_MODEL=%s -> using the lightweight built-in embedder (lowest memory).", EMBED_MODEL)
+        return HashingEmbedder()
     for attempt in range(3):
         try:
             return FastEmbedder(EMBED_MODEL)
@@ -1152,10 +1176,13 @@ def build_index():
         t0 = time.time()
         chunks = build_chunks()
         embedder = make_embedder()
+        log.info("Embedding model loaded (RAM %d MB).", rss_mb())
         STATE["retriever"] = Retriever(chunks, embedder)
         STATE["chunks"] = len(chunks)
         STATE["embedder"] = embedder.name
-        log.info("Knowledge base ready: %d chunks in %.1fs.", len(chunks), time.time() - t0)
+        import gc
+        gc.collect()
+        log.info("Knowledge base ready: %d chunks in %.1fs (RAM %d MB).", len(chunks), time.time() - t0, rss_mb())
     except Exception as e:
         log.exception("Index build failed")
         STATE["error"] = str(e)
@@ -1285,6 +1312,14 @@ def respond(message, history):
         yield f"The knowledge base failed to load: {STATE['error']}"
         return
 
+    try:
+        yield from _answer(question, history)
+    except Exception as e:
+        log.exception("Error while answering")
+        yield f"Sorry, something went wrong while answering: {e}. Please try again."
+
+
+def _answer(question, history):
     context, ids, pairs = build_context(question, history)
     messages = [{"role": "system", "content": SYSTEM_PROMPT}]
     for u, a in pairs[-2:]:
